@@ -1,6 +1,8 @@
+mod clock;
 mod desktop;
 mod fan;
 mod hardware;
+mod performance;
 #[cfg(test)]
 mod tests;
 mod ui;
@@ -25,6 +27,7 @@ fn perform(
     s: &Snapshot,
     cancel: Arc<AtomicBool>,
     mut reading: impl FnMut(fan::Reading),
+    mut progress: impl FnMut(String),
 ) -> Result<String> {
     if !hardware::is_target(s) {
         return Err("Bukan Axioo Pongo 725".into());
@@ -71,7 +74,9 @@ fn perform(
         .lines()
         .map_while(|l| l.ok())
     {
-        if let Some(json) = line.strip_prefix('@') {
+        if let Some(v) = line.strip_prefix('~') {
+            progress(v.to_owned())
+        } else if let Some(json) = line.strip_prefix('@') {
             if let Ok(v) = serde_json::from_str(json) {
                 reading(v)
             }
@@ -104,11 +109,15 @@ pongo-cc profile NAMA
 pongo-cc light ZONA PERSEN [RRGGBB]
 pongo-cc screen PERSEN
 pongo-cc charge MULAI SELESAI | SELESAI | standard
-pongo-cc gpu PROGRAM [ARG...]
+pongo-cc gpu PROGRAM [ARG...]  Jalankan lewat PRIME
+pongo-cc nvidia status | off | on    off = RTD3 saat idle
+pongo-cc cpu status | turbo on|off | limits MIN MAX | epp MODE | governor MODE
+pongo-cc oc info | reset | run CORE_MHZ VRAM_MHZ DETIK
 pongo-cc macro TOMBOL URUTAN
 Kontrol Clevo bersifat eksperimental. Baca README dahulu.";
 fn parse(args: &[&str]) -> Result<Action> {
     use fan::{Policy as P, Request as R};
+    use performance::Setting as S;
     let n = |x: &str| {
         x.parse::<u32>()
             .map_err(|_| "Angka tidak valid".to_string())
@@ -118,6 +127,17 @@ fn parse(args: &[&str]) -> Result<Action> {
             .map_err(|_| "Persentase tidak valid".to_string())
     };
     Ok(match args {
+        ["cpu", "turbo", v @ ("on" | "off")] => Action::Tune(S::Turbo(*v == "on")),
+        ["cpu", "limits", lo, hi] => Action::Tune(S::Limits(n(lo)?, n(hi)?)),
+        ["cpu", "epp", v] => Action::Tune(S::Epp(v.to_string())),
+        ["cpu", "governor", v] => Action::Tune(S::Governor(v.to_string())),
+        ["nvidia", v @ ("on" | "off")] => Action::Tune(S::NvidiaAuto(*v == "off")),
+        ["oc", "run", core, mem, secs] => Action::Tune(S::Clock {
+            core: core.parse().map_err(|_| "Offset core tidak valid")?,
+            memory: mem.parse().map_err(|_| "Offset VRAM tidak valid")?,
+            seconds: n(secs)?,
+        }),
+        ["oc", "reset"] => Action::Tune(S::ResetClock),
         ["profile", name] => Action::Profile(name.to_string()),
         ["clevo", name] => Action::Clevo(R::Profile(name.to_string())),
         ["fan", "watch", t] => Action::Clevo(R::Watch(n(t)?)),
@@ -160,18 +180,24 @@ fn entry() -> Result<()> {
             serde_json::to_string_pretty(&hardware::live(args.len() == 2)).unwrap()
         ),
         _ if root => return Err("Jalankan sebagai pengguna biasa, tanpa sudo.".into()),
+        ["cpu", "status"] => println!(
+            "{}",
+            serde_json::to_string_pretty(&performance::cpu(Path::new("/sys"))).unwrap()
+        ),
+        ["nvidia", "status"] => println!(
+            "{}",
+            serde_json::to_string_pretty(
+                &performance::nvidia(Path::new("/sys")).ok_or("RTX 2050 PCI tidak terdeteksi")?
+            )
+            .unwrap()
+        ),
+        ["oc", "info"] => println!("{}", serde_json::to_string_pretty(&clock::info()?).unwrap()),
         [] => return ui::launch(false, None),
         ["--demo"] => return ui::launch(true, None),
         ["--demo", "--snapshot", path] => return ui::launch(true, Some(path.to_string())),
         ["gpu", program, params @ ..] => {
             use std::os::unix::process::CommandExt;
-            return Err(Command::new(program)
-                .args(params)
-                .env("__NV_PRIME_RENDER_OFFLOAD", "1")
-                .env("__GLX_VENDOR_LIBRARY_NAME", "nvidia")
-                .env("__VK_LAYER_NV_optimus", "NVIDIA_only")
-                .exec()
-                .to_string());
+            return Err(performance::prime(program, params).exec().to_string());
         }
         ["macro", key, seq] => println!("{}", desktop::bind(key, seq)?),
         _ => {
@@ -180,10 +206,13 @@ fn entry() -> Result<()> {
             signal_hook::flag::register(libc::SIGINT, cancel.clone()).map_err(|e| e.to_string())?;
             println!(
                 "{}",
-                perform(a, &hardware::live(false), cancel, |r| println!(
-                    "{}",
-                    serde_json::to_string(&r).unwrap()
-                ))?
+                perform(
+                    a,
+                    &hardware::live(false),
+                    cancel,
+                    |r| println!("{}", serde_json::to_string(&r).unwrap()),
+                    |s| println!("{s}")
+                )?
             );
         }
     }

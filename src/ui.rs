@@ -1,7 +1,8 @@
 use crate::{
-    Result, desktop,
+    Result, clock, desktop,
     fan::{self, Policy, Reading, Request},
     hardware::{self, Action, Snapshot},
+    performance::{self, Setting},
 };
 use eframe::egui::{self, Color32 as C, RichText as T, *};
 use std::{
@@ -24,20 +25,26 @@ const SOFT: C = C::from_rgb(158, 176, 194);
 const MINT: C = C::from_rgb(88, 225, 189);
 const BLUE: C = C::from_rgb(121, 164, 255);
 const GOLD: C = C::from_rgb(251, 187, 106);
-const TABS: [&str; 6] = [
+const TABS: [&str; 9] = [
     "Ringkasan",
     "Kipas",
     "Daya & baterai",
     "Keyboard",
     "Pintasan",
+    "Performa CPU",
+    "NVIDIA & PRIME",
+    "GPU Overclock",
     "Sistem",
 ];
-const SUB: [&str; 6] = [
+const SUB: [&str; 9] = [
     "Pantau suhu, pendinginan, dan daya laptop.",
     "Kontrol kedua kipas melalui driver Clevo.",
     "Atur konsumsi daya dan siklus pengisian.",
     "Sesuaikan warna dan kecerahan lampu tombol.",
     "Buat urutan tombol dan pintasan desktop.",
+    "Kelola Turbo, batas performa Intel dan kebijakan seluruh inti.",
+    "Kelola daya RTX 2050 dan jalankan aplikasi dengan GPU NVIDIA.",
+    "Offset sementara untuk keadaan performa P0. Pantau suhu selama sesi.",
     "Perangkat, driver, dan preferensi aplikasi.",
 ];
 
@@ -131,6 +138,7 @@ enum Event {
     Sample(Reading),
     Data(Box<Snapshot>),
     Status(String),
+    Offset(Result<clock::Info>),
 }
 struct Panel {
     demo: bool,
@@ -148,6 +156,12 @@ struct Panel {
     msg: String,
     sample: Option<Reading>,
     nvidia: bool,
+    cpu_limits: [u32; 2],
+    prime_cmd: String,
+    oc: Option<clock::Info>,
+    clocks: [i32; 2],
+    oc_time: u32,
+    oc_confirm: bool,
     zone: usize,
     color: [u8; 3],
     light: u32,
@@ -213,13 +227,19 @@ impl Panel {
                 b.and_then(|v| v.end).unwrap_or(80),
             ],
             screen: snap.panel.as_ref().map_or(60, |l| l.percent),
+            cpu_limits: snap.scaling.limits.unwrap_or([10, 100]),
+            prime_cmd: String::new(),
+            oc: if demo { Some(clock::demo()) } else { None },
+            clocks: [0, 0],
+            oc_time: 30,
+            oc_confirm: false,
             demo,
             tab: if shot.is_some() {
                 std::env::var("PONGO_PREVIEW_TAB")
                     .ok()
                     .and_then(|s| s.parse::<usize>().ok())
                     .unwrap_or(0)
-                    .min(5)
+                    .min(TABS.len() - 1)
             } else {
                 0
             },
@@ -259,6 +279,9 @@ impl Panel {
             match msg {
                 Event::Data(s) => {
                     self.polling = false;
+                    if s.nvidia.as_ref().is_some_and(|g| g.policy == "auto") {
+                        self.nvidia = false;
+                    }
                     self.snap = *s;
                     self.series.pop_front();
                     self.series.push_back(self.snap.temp);
@@ -276,6 +299,19 @@ impl Panel {
                     self.sample = Some(r);
                 }
                 Event::Status(s) => self.msg = s,
+                Event::Offset(result) => {
+                    self.busy = false;
+                    match result {
+                        Ok(info) => {
+                            self.oc = Some(info);
+                            self.msg = "Sampel offset NVML diperbarui.".into();
+                        }
+                        Err(e) => {
+                            self.oc = None;
+                            self.msg = format!("Gagal · {e}");
+                        }
+                    }
+                }
             }
         }
         if !self.polling && self.last.elapsed() >= Duration::from_secs(2) {
@@ -300,9 +336,32 @@ impl Panel {
         if !self.ready() {
             return;
         }
+        if matches!(a, Action::Tune(Setting::NvidiaAuto(true))) {
+            self.nvidia = false;
+        }
         if self.demo {
             let s = &mut self.snap;
             match a {
+                Action::Tune(v) => match v {
+                    Setting::NvidiaAuto(auto) => {
+                        if let Some(g) = &mut s.nvidia {
+                            g.policy = if auto { "auto" } else { "on" }.into();
+                            g.runtime = if auto { "suspended" } else { "active" }.into();
+                            g.state = if auto { "D3cold" } else { "D0" }.into();
+                        }
+                    }
+                    Setting::Turbo(b) => s.scaling.turbo = Some(b),
+                    Setting::Limits(lo, hi) => s.scaling.limits = Some([lo, hi]),
+                    Setting::Governor(v) => s.scaling.governor = v,
+                    Setting::Epp(v) => s.scaling.epp = v,
+                    Setting::Clock { core, memory, .. } => {
+                        if let Some(i) = &mut self.oc {
+                            i.core.current = core;
+                            i.memory.current = memory;
+                        }
+                    }
+                    Setting::ResetClock => self.oc = Some(clock::demo()),
+                },
                 Action::Light(zone, n, c) => {
                     if let Some(l) = s.lights.iter_mut().find(|l| l.id == zone) {
                         l.percent = n;
@@ -337,15 +396,31 @@ impl Panel {
             return;
         }
         self.busy = true;
-        self.session = matches!(a, Action::Clevo(Request::Timed(..) | Request::Watch(_)));
+        self.session = matches!(
+            a,
+            Action::Clevo(Request::Timed(..) | Request::Watch(_))
+                | Action::Tune(Setting::Clock { .. })
+        );
+        if matches!(a, Action::Tune(Setting::Clock { .. } | Setting::ResetClock)) {
+            self.oc = None;
+            self.oc_confirm = false;
+        }
         self.sample = None;
         self.msg = "Menunggu otorisasi atau respons driver...".into();
         self.stop = Default::default();
         let (stop, tx, s) = (self.stop.clone(), self.tx.clone(), self.snap.clone());
         thread::spawn(move || {
-            let r = crate::perform(a, &s, stop, |r| {
-                let _ = tx.send(Event::Sample(r));
-            });
+            let r = crate::perform(
+                a,
+                &s,
+                stop,
+                |r| {
+                    let _ = tx.send(Event::Sample(r));
+                },
+                |s| {
+                    let _ = tx.send(Event::Status(s));
+                },
+            );
             let _ = tx.send(Event::Done(r));
         });
     }
@@ -830,6 +905,294 @@ impl Panel {
             );
         });
     }
+    fn cpu_page(&mut self, ui: &mut Ui) {
+        let c = self.snap.scaling.clone();
+        let can = self.ready();
+        card(ui, |ui| {
+            title(
+                ui,
+                if self.snap.cpu.is_empty() {
+                    "CPU"
+                } else {
+                    &self.snap.cpu
+                },
+            );
+            label(
+                ui,
+                format!(
+                    "{}   ·   {} kebijakan   ·   CPU 0  {}",
+                    c.driver,
+                    c.policies,
+                    val(self.snap.freq, " MHz")
+                ),
+            );
+            if let Some(on) = c.turbo {
+                ui.horizontal(|ui| {
+                    ui.label("Turbo Boost");
+                    ui.add_enabled_ui(can, |ui| {
+                        for (v, name) in [(true, "Aktif"), (false, "Nonaktif")] {
+                            if chip(ui, name, v == on) && v != on {
+                                self.send(Action::Tune(Setting::Turbo(v)))
+                            }
+                        }
+                    });
+                });
+            } else {
+                label(ui, "Turbo tidak diekspos kernel.")
+            }
+            if let Some([min, max]) = c.limits {
+                label(
+                    ui,
+                    format!("intel_pstate   /   Batas saat ini {min}% – {max}%"),
+                );
+                ui.add(
+                    Slider::new(&mut self.cpu_limits[0], 0..=100)
+                        .suffix("%")
+                        .text("Minimum"),
+                );
+                ui.add(
+                    Slider::new(&mut self.cpu_limits[1], 1..=100)
+                        .suffix("%")
+                        .text("Maksimum"),
+                );
+                let [lo, hi] = self.cpu_limits;
+                ui.horizontal(|ui| {
+                    if action(
+                        ui,
+                        "Terapkan batas",
+                        can && lo <= hi && [lo, hi] != [min, max],
+                    ) {
+                        self.send(Action::Tune(Setting::Limits(lo, hi)))
+                    }
+                    if ui.button("Muat nilai aktif").clicked() {
+                        self.cpu_limits = [min, max]
+                    }
+                    if lo > hi {
+                        ui.colored_label(GOLD, "Minimum melebihi maksimum.");
+                    }
+                });
+            } else {
+                label(ui, "Batas persentase intel_pstate tidak tersedia.")
+            }
+        });
+        card(ui, |ui| {
+            for (name, cur, items, epp) in [
+                ("Governor", c.governor, c.governors, false),
+                ("Preferensi energi (EPP)", c.epp, c.preferences, true),
+            ] {
+                title(ui, name);
+                if items.is_empty() {
+                    label(ui, "Tidak ada pilihan yang didukung semua inti.");
+                    continue;
+                }
+                ui.add_enabled_ui(can, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for v in items {
+                            if chip(ui, &v, cur == v) && cur != v {
+                                self.send(Action::Tune(if epp {
+                                    Setting::Epp(v)
+                                } else {
+                                    Setting::Governor(v)
+                                }))
+                            }
+                        }
+                    })
+                });
+                if cur == "beragam" {
+                    label(ui, "Nilai setiap kebijakan berbeda.")
+                }
+            }
+            label(
+                ui,
+                "Pilihan diterapkan ke semua kebijakan. Profil daya sistem bisa mengganti nilai ini.",
+            );
+        });
+    }
+    fn graphics_page(&mut self, ui: &mut Ui) {
+        card(ui, |ui| {
+            title(ui, "NVIDIA Power Off   /   Runtime D3");
+            let Some(g) = self.snap.nvidia.clone() else {
+                label(
+                    ui,
+                    "RTX 2050 tidak ditemukan pada bus PCI. Periksa driver dan mode daya.",
+                );
+                return;
+            };
+            row(ui, "Perangkat", format!("RTX 2050    ·    {}", g.pci));
+            row(
+                ui,
+                "Status aktual",
+                format!(
+                    "{}    ·    {}    ·    power/control = {}",
+                    g.runtime, g.state, g.policy
+                ),
+            );
+            if g.policy == "auto" && g.runtime == "active" && g.displays.is_empty() {
+                label(
+                    ui,
+                    "GPU masih aktif. Tutup aplikasi 3D dan pemantau GPU, lalu periksa kembali.",
+                );
+            }
+            if !g.displays.is_empty() {
+                ui.colored_label(
+                    GOLD,
+                    format!(
+                        "Layar NVIDIA aktif di {}. Lepaskan untuk mode hemat.",
+                        g.displays.join(", ")
+                    ),
+                );
+            }
+            if !g.usable() {
+                label(ui, "Driver nvidia atau runtime PM belum tersedia.")
+            }
+            ui.horizontal(|ui| {
+                let can = self.ready() && g.usable();
+                if action(ui, "Tidur saat idle", can && g.displays.is_empty()) {
+                    self.send(Action::Tune(Setting::NvidiaAuto(true)))
+                }
+                if ui.add_enabled(can, Button::new("Selalu aktif")).clicked() {
+                    self.send(Action::Tune(Setting::NvidiaAuto(false)))
+                }
+            });
+            label(
+                ui,
+                "Mode auto mengizinkan GPU tidur saat tidak digunakan. Periksa status suspended dan D3cold. Pembacaan NVML dapat membangunkannya.",
+            );
+        });
+        card(ui, |ui| {
+            title(ui, "PRIME Render Offload");
+            label(
+                ui,
+                "Tulis nama program dan argumen. Gunakan tanda kutip untuk spasi. Tanpa shell.",
+            );
+            ui.add(
+                TextEdit::singleline(&mut self.prime_cmd)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Contoh: blender"),
+            );
+            ui.horizontal_wrapped(|ui| {
+                if action(
+                    ui,
+                    "Jalankan di RTX",
+                    !self.demo
+                        && !self.busy
+                        && !self.prime_cmd.trim().is_empty()
+                        && self.snap.nvidia.as_ref().is_some_and(|g| g.driver),
+                ) {
+                    self.msg = performance::launch_prime(&self.prime_cmd)
+                        .unwrap_or_else(|e| format!("Gagal · {e}"));
+                }
+                if ui.button("Salin opsi Steam").clicked() {
+                    ui.ctx().copy_text("pongo-cc gpu %command%".into());
+                    self.msg = "Opsi peluncuran Steam disalin.".into();
+                }
+                if ui.button("GPU Overclock").clicked() {
+                    self.tab = 7;
+                }
+            });
+            label(
+                ui,
+                "Untuk menguji renderer, jalankan pongo-cc gpu glxinfo -B di terminal.",
+            );
+        });
+    }
+    fn overclock_page(&mut self, ui: &mut Ui) {
+        let can = self.ready() && self.snap.nvidia.as_ref().is_some_and(|g| g.is_2050());
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                title(ui, "NVIDIA   /   P0");
+                if action(ui, "Baca NVML", !self.busy) {
+                    if self.demo {
+                        self.msg = "Sampel simulasi.".into();
+                    } else {
+                        self.busy = true;
+                        let tx = self.tx.clone();
+                        thread::spawn(move || {
+                            let _ = tx.send(Event::Offset(clock::info()));
+                        });
+                    }
+                }
+                if ui.add_enabled(can, Button::new("Reset ke 0 MHz")).clicked() {
+                    self.send(Action::Tune(Setting::ResetClock))
+                }
+            });
+            if let Some(i) = &self.oc {
+                label(
+                    ui,
+                    format!(
+                        "{}    ·    sampel {} °C    ·    core {:+} MHz    ·    VRAM {:+} MHz",
+                        i.name, i.temperature, i.core.current, i.memory.current
+                    ),
+                );
+            } else {
+                label(
+                    ui,
+                    "Baca offset untuk memeriksa dukungan. Permintaan ini dapat membangunkan GPU.",
+                );
+            }
+        });
+        card(ui, |ui| {
+            title(ui, "Sesi overclock sementara");
+            let Some(i) = self.oc.clone() else {
+                label(ui, "Kontrol akan tersedia setelah pembacaan berhasil.");
+                return;
+            };
+            if !can {
+                ui.colored_label(
+                    GOLD,
+                    "Penulisan memerlukan Pongo 725 dan driver NVIDIA untuk RTX 2050.",
+                );
+            }
+            let mut valid = i.temperature < clock::TEMP_LIMIT;
+            if !valid {
+                ui.colored_label(GOLD, "Sampel suhu mencapai batas sesi. Tunggu hingga GPU dingin, lalu baca NVML lagi.");
+            }
+            for (idx, off, cap, name) in [(0, i.core, 100, "Core"), (1, i.memory, 300, "VRAM")] {
+                let max = off.max.min(cap);
+                if off.min > 0 || max < 0 {
+                    label(ui, "Rentang NVML tidak kompatibel.");
+                    valid = false;
+                    continue;
+                }
+                ui.add(
+                    Slider::new(&mut self.clocks[idx], 0..=max)
+                        .suffix(" MHz")
+                        .text(name),
+                );
+            }
+            ui.add(
+                Slider::new(&mut self.oc_time, 5..=600)
+                    .suffix(" dtk")
+                    .text("Durasi"),
+            );
+            if !self.snap.ac {
+                ui.colored_label(GOLD, "Sambungkan adaptor daya untuk memulai.");
+            }
+            label(
+                ui,
+                format!(
+                    "Target adalah offset absolut. Sesi meminta pemulihan nilai semula saat berakhir, adaptor dicabut, sensor gagal atau suhu mencapai {} °C.",
+                    clock::TEMP_LIMIT
+                ),
+            );
+            ui.checkbox(
+                &mut self.oc_confirm,
+                "Saya memahami risiko hang dan kehilangan data. Batas aplikasi tidak menjamin stabilitas.",
+            );
+            let [core, memory] = self.clocks;
+            if action(
+                ui,
+                "Mulai sesi P0",
+                can && valid && self.oc_confirm && self.snap.ac && (core > 0 || memory > 0),
+            ) {
+                self.send(Action::Tune(Setting::Clock {
+                    core,
+                    memory,
+                    seconds: self.oc_time,
+                }));
+            }
+        });
+    }
     fn system(&mut self, ui: &mut Ui) {
         card(ui, |ui| {
             title(ui, "Identitas perangkat");
@@ -879,7 +1242,11 @@ impl Panel {
         card(ui, |ui| {
             title(ui, "Preferensi");
             ui.add_enabled_ui(!self.demo,|ui|{
-                ui.checkbox(&mut self.nvidia,"Baca nvidia-smi setiap 2 detik. Dapat membangunkan GPU dan menambah konsumsi daya.");
+                if self.snap.nvidia.as_ref().is_some_and(|g|g.policy=="auto"){
+                    label(ui, "Pemantauan nvidia-smi dijeda selama Runtime D3 otomatis.");
+                }else{
+                    ui.checkbox(&mut self.nvidia,"Baca nvidia-smi setiap 2 detik. Dapat membangunkan GPU dan menambah konsumsi daya.");
+                }
                 let mut startup=desktop::startup();
                 if ui.checkbox(&mut startup,"Buka panel saat masuk desktop").changed(){let _=self.tx.send(Event::Status(desktop::autostart(startup).unwrap_or_else(|e|e)));}
             });
@@ -909,11 +1276,11 @@ impl eframe::App for Panel {
                     ui.label(T::new("PONGO").size(22.).strong());
                 });
                 label(ui, "Control Center");
-                ui.add_space(28.);
+                ui.add_space(16.);
                 for (i, t) in TABS.iter().enumerate() {
                     let on = i == self.tab;
                     let b = Button::new(T::new(*t).size(15.).color(if on { MINT } else { SOFT }))
-                        .min_size(vec2(ui.available_width(), 40.))
+                        .min_size(vec2(ui.available_width(), 34.))
                         .fill(if on { C::from_rgb(24, 56, 54) } else { NAV })
                         .stroke(Stroke::NONE)
                         .corner_radius(9);
@@ -984,6 +1351,9 @@ impl eframe::App for Panel {
                         2 => self.power(ui),
                         3 => self.keyboard(ui),
                         4 => self.shortcuts(ui),
+                        5 => self.cpu_page(ui),
+                        6 => self.graphics_page(ui),
+                        7 => self.overclock_page(ui),
                         _ => self.system(ui),
                     });
             });

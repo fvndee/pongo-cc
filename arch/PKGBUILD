@@ -1,13 +1,14 @@
 pkgname=pongo-cc
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
+url='https://github.com/fvndee/pongo-cc'
 pkgdesc='Rust desktop control center for the Axioo Pongo 725'
 arch=('x86_64')
 license=('MIT')
 depends=('glibc>=2.43' 'gcc-libs' 'libglvnd' 'libxkbcommon' 'libxkbcommon-x11' 'wayland' 'libx11' 'libxcursor' 'libxi' 'libxrandr' 'polkit')
 makedepends=('cargo')
 optdepends=('power-profiles-daemon: Linux power profiles'
-            'nvidia-utils: GPU temperature and PRIME offload'
+            'nvidia-utils: NVIDIA PRIME, temperature and NVML clock offsets'
             'keyd: temporary keyboard macros'
             'clevo-drivers-dkms-git: optional third-party Clevo driver, review before use')
 options=('!strip' '!debug' '!lto')
@@ -28,4 +29,5 @@ package() {
     install -Dm644 pongo-cc.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/pongo-cc.svg"
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
     install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+    install -Dm644 -t "$pkgdir/usr/share/doc/$pkgname/docs" docs/*.png
 }

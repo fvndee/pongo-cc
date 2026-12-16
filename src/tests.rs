@@ -174,3 +174,180 @@ fn reject_partial_update_when_attribute_missing() {
     assert!(change(vec![(a.clone(), "new".into()), (b, "wrong".into())]).is_err());
     assert_eq!(read(a), "old");
 }
+
+#[test]
+fn intel_turbo_and_limits_checked() {
+    let f = Fixture::new();
+    let p = "devices/system/cpu/intel_pstate";
+    f.add(
+        p,
+        &[
+            ("no_turbo", "0"),
+            ("min_perf_pct", "10"),
+            ("max_perf_pct", "60"),
+        ],
+    );
+    assert_eq!(scan(&f.0).scaling.turbo, Some(true));
+    apply(&f.0, parse(&["cpu", "turbo", "off"]).unwrap()).unwrap();
+    assert_eq!(read(f.0.join(p).join("no_turbo")), "1");
+    for args in [["80", "95"], ["8", "65"]] {
+        apply(&f.0, parse(&["cpu", "limits", args[0], args[1]]).unwrap()).unwrap();
+        assert_eq!(
+            scan(&f.0).scaling.limits,
+            Some(args.map(|v| v.parse().unwrap()))
+        );
+    }
+    for (lo, hi) in [("0", "0"), ("90", "25"), ("20", "101")] {
+        assert!(apply(&f.0, parse(&["cpu", "limits", lo, hi]).unwrap()).is_err());
+        assert_eq!(scan(&f.0).scaling.limits, Some([8, 65]));
+    }
+    f.add("class/dmi/id", &[("product_name", "Other")]);
+    assert!(apply(&f.0, parse(&["cpu", "turbo", "on"]).unwrap()).is_err());
+    assert_eq!(read(f.0.join(p).join("no_turbo")), "1");
+}
+
+#[test]
+fn cpu_choices_must_be_supported_by_every_policy() {
+    let f = Fixture::new();
+    let dir = "devices/system/cpu/cpufreq";
+    f.add(dir, &[("boost", "0")]);
+    for (id, initial, modes) in [
+        (0, "performance", "balance_power power performance"),
+        (10, "power", "power performance"),
+    ] {
+        f.add(
+            &format!("{dir}/policy{id}"),
+            &[
+                ("scaling_driver", "intel_pstate"),
+                ("scaling_governor", "powersave"),
+                ("scaling_available_governors", "powersave performance"),
+                ("energy_performance_preference", initial),
+                ("energy_performance_available_preferences", modes),
+            ],
+        );
+    }
+    let cpu = scan(&f.0).scaling;
+    assert_eq!(cpu.policies, 2);
+    assert_eq!(cpu.preferences, ["power", "performance"]);
+    assert_eq!(cpu.epp, "beragam");
+    for args in [
+        ["cpu", "epp", "balance_power"],
+        ["cpu", "governor", "../other"],
+    ] {
+        assert!(apply(&f.0, parse(&args).unwrap()).is_err());
+    }
+    for args in [
+        ["cpu", "turbo", "on"],
+        ["cpu", "epp", "power"],
+        ["cpu", "governor", "performance"],
+    ] {
+        apply(&f.0, parse(&args).unwrap()).unwrap();
+    }
+    let cpu = scan(&f.0).scaling;
+    assert_eq!(cpu.turbo, Some(true));
+    assert_eq!(cpu.epp, "power");
+    assert_eq!(cpu.governor, "performance");
+    assert_eq!(read(f.0.join(dir).join("boost")), "1");
+}
+
+const PCI: &str = "bus/pci/devices/0000:01:00";
+fn gpu_fixture() -> Fixture {
+    let f = Fixture::new();
+    for (id, vendor) in [(0, "0x10de"), (1, "0x10de"), (2, "0x8086")] {
+        f.add(&format!("{PCI}.{id}"), &[("vendor", vendor)]);
+        f.add(
+            &format!("{PCI}.{id}/power"),
+            &[("control", "on"), ("runtime_status", "active")],
+        );
+    }
+    f.add(
+        &format!("{PCI}.0"),
+        &[
+            ("device", "0x25ad"),
+            ("class", "0x030200"),
+            ("power_state", "D0"),
+        ],
+    );
+    std::os::unix::fs::symlink(
+        "/sys/bus/pci/drivers/nvidia",
+        f.0.join(format!("{PCI}.0/driver")),
+    )
+    .unwrap();
+    f
+}
+#[test]
+fn rtd3_blocks_active_output_and_concurrent_sessions() {
+    let f = gpu_fixture();
+    let connector = format!("{PCI}.0/drm/card1/card1-HDMI-A-1");
+    f.add(&connector, &[("enabled", "enabled")]);
+    let off = || apply(&f.0, parse(&["nvidia", "off"]).unwrap());
+    assert!(off().unwrap_err().contains("HDMI-A-1"));
+    f.add(&connector, &[("enabled", "disabled")]);
+    let lock = crate::performance::lock(&f.0.join(format!("{PCI}.0"))).unwrap();
+    assert!(off().is_err());
+    drop(lock);
+    for id in [0, 1] {
+        assert_eq!(read(f.0.join(format!("{PCI}.{id}/power/control"))), "on");
+    }
+    f.add(&format!("{PCI}.0"), &[("device", "0x1234")]);
+    assert!(off().is_err());
+    assert!(scan(&f.0).nvidia.is_none());
+}
+#[test]
+fn runtime_pm_only_touches_matching_functions_and_skips_gpu_sensor() {
+    let f = gpu_fixture();
+    f.add(
+        "class/hwmon/hwmon1",
+        &[("name", "nvidia"), ("temp1_input", "48000")],
+    );
+    assert_eq!(scan(&f.0).temp[1], Some(48));
+    apply(&f.0, parse(&["nvidia", "off"]).unwrap()).unwrap();
+    let status = scan(&f.0);
+    assert_eq!(status.temp[1], None);
+    let gpu = status.nvidia.unwrap();
+    assert_eq!(gpu.policy, "auto");
+    assert_eq!(gpu.runtime, "active"); // policy alone never proves a power transition
+    assert_eq!(read(f.0.join(format!("{PCI}.1/power/control"))), "auto");
+    assert_eq!(read(f.0.join(format!("{PCI}.2/power/control"))), "on");
+    apply(&f.0, parse(&["nvidia", "on"]).unwrap()).unwrap();
+    assert_eq!(scan(&f.0).nvidia.unwrap().policy, "on");
+}
+
+#[test]
+fn prime_preserves_argv_and_sets_vendor() {
+    let args = ["a b", "--flag", "; echo text"];
+    let command = crate::performance::prime("app", &args);
+    assert_eq!(command.get_args().collect::<Vec<_>>(), args);
+    let env = command
+        .get_envs()
+        .map(|(k, v)| (k.to_str().unwrap(), v.unwrap().to_str().unwrap()))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(env["__GLX_VENDOR_LIBRARY_NAME"], "nvidia");
+    assert_eq!(env["__NV_PRIME_RENDER_OFFLOAD"], "1");
+    assert_eq!(env["__VK_LAYER_NV_optimus"], "NVIDIA_only");
+    assert!(crate::performance::launch_prime("app 'oops").is_err());
+    assert!(crate::performance::launch_prime("   ").is_err());
+}
+#[test]
+fn no_writes_without_compatible_devices() {
+    let f = Fixture::new();
+    assert!(!scan(&f.0).ac);
+    f.add(
+        "class/power_supply/ADP1",
+        &[("type", "Mains"), ("online", "1")],
+    );
+    assert!(scan(&f.0).ac);
+    for args in [
+        &["oc", "run", "1", "1", "5"][..],
+        &["oc", "reset"],
+        &["cpu", "turbo", "on"],
+        &["nvidia", "off"],
+    ] {
+        let act = parse(args).unwrap();
+        let json = serde_json::to_string(&act).unwrap();
+        assert!(apply(&f.0, serde_json::from_str(&json).unwrap()).is_err());
+    }
+    assert!(parse(&["cpu", "limits", "-1", "90"]).is_err());
+    assert!(parse(&["nvidia", "force"]).is_err());
+    assert!(parse(&["oc", "run", "0", "0"]).is_err());
+}

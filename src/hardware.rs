@@ -1,4 +1,7 @@
-use crate::{Result, fan};
+use crate::{
+    Result, fan,
+    performance::{self, Cpu, Nvidia, Setting},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -8,6 +11,9 @@ use std::{
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct Snapshot {
+    pub scaling: Cpu,
+    pub nvidia: Option<Nvidia>,
+    pub ac: bool,
     pub vendor: String,
     pub model: String,
     pub bios: String,
@@ -56,6 +62,7 @@ pub enum Action {
     Standard,
     Profile(String),
     Clevo(fan::Request),
+    Tune(Setting),
 }
 
 pub fn read(p: impl AsRef<Path>) -> String {
@@ -166,6 +173,9 @@ fn temperatures(p: &Path) -> Option<i32> {
 pub fn scan(sys: &Path) -> Snapshot {
     let dmi = sys.join("class/dmi/id");
     let mut s = Snapshot {
+        scaling: performance::cpu(sys),
+        nvidia: performance::nvidia(sys),
+        ac: performance::ac_online(sys),
         vendor: read(dmi.join("sys_vendor")),
         model: read(dmi.join("product_name")),
         bios: read(dmi.join("bios_version")),
@@ -201,6 +211,13 @@ pub fn scan(sys: &Path) -> Snapshot {
         s.chips.push(name.clone());
         match name.as_str() {
             "coretemp" | "k10temp" => s.temp[0] = s.temp[0].max(temperatures(&p)),
+            "nvidia" | "nouveau"
+                if s.nvidia
+                    .as_ref()
+                    .is_some_and(|g| g.policy == "auto" || g.runtime == "suspended") =>
+            {
+                s.gpu = name.clone();
+            }
             "nvidia" | "nouveau" | "amdgpu" => {
                 s.temp[1] = temperatures(&p);
                 s.gpu = name.clone();
@@ -391,12 +408,40 @@ pub fn apply(sys: &Path, a: Action) -> Result<String> {
             change(items)
         }
         Action::Clevo(r) => fan::run(r, &s),
+        Action::Tune(setting) => performance::apply(sys, setting),
         _ => Err("Permintaan tidak didukung".into()),
     }
 }
 
 pub fn demo(t: f32) -> Snapshot {
     Snapshot {
+        scaling: Cpu {
+            driver: "intel_pstate".into(),
+            turbo: Some(true),
+            limits: Some([10, 100]),
+            governor: "powersave".into(),
+            governors: vec!["powersave".into(), "performance".into()],
+            epp: "balance_performance".into(),
+            preferences: [
+                "performance",
+                "balance_performance",
+                "balance_power",
+                "power",
+            ]
+            .map(String::from)
+            .to_vec(),
+            policies: 16,
+        },
+        nvidia: Some(Nvidia {
+            pci: "0000:01:00.0".into(),
+            device: "0x25ad".into(),
+            runtime: "active".into(),
+            state: "D0".into(),
+            policy: "on".into(),
+            displays: vec![],
+            driver: true,
+        }),
+        ac: true,
         vendor: "Axioo".into(),
         model: "Pongo 725".into(),
         bios: "SIM".into(),

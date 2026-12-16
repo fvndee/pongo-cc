@@ -2000,14 +2000,16 @@ dependencies = [
 
 [[package]]
 name = "pongo-cc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "eframe",
  "ksni",
  "libc",
+ "libloading",
  "png 0.17.16",
  "serde",
  "serde_json",
+ "shlex",
  "signal-hook",
 ]
 
