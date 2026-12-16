@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Pongo Control Center
+Comment=Pantau dan atur Axioo Pongo 725
+Exec=/usr/bin/pongo-cc
+Icon=pongo-cc
+Terminal=false
+Categories=System;Settings;HardwareSettings;
+StartupWMClass=pongo-cc
